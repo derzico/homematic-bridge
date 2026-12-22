@@ -6,6 +6,7 @@ import yaml
 
 import app.state as state
 import app.runtime_services as services
+from app.loxone_udp import SendResult
 from config.loader import validate_config
 
 
@@ -25,7 +26,7 @@ def snapshot():
 
 
 def test_runtime_snapshot_sends_only_state(runtime):
-    with patch.object(services, "push_system_state") as push:
+    with patch.object(services, "push_system_state", return_value=SendResult(1, 1)) as push:
         assert runtime.sync_snapshot(snapshot()) > 0
     push.assert_called_once_with("192.0.2.1", 7777, snapshot())
     assert runtime.last_sync_error is None
@@ -57,7 +58,7 @@ def test_runtime_serializes_full_sync(runtime):
 def test_runtime_loads_snapshot_at_sync_time(runtime):
     with open(state.config_internal["system_state_path"], "w") as stream:
         json.dump(snapshot(), stream)
-    with patch.object(services, "push_system_state") as push:
+    with patch.object(services, "push_system_state", return_value=SendResult(1, 1)) as push:
         runtime.sync_snapshot()
     push.assert_called_once_with("192.0.2.1", 7777, snapshot())
 
@@ -129,6 +130,7 @@ def test_resync_api_does_not_claim_delivery(flask_client):
     state.API_KEY = "private-test-key"
     state.runtime_services = MagicMock()
     state.runtime_services.sync_snapshot.return_value = 123
+    state.runtime_services.last_sync_packets = 4
     response = flask_client.post("/api/loxone/resync", headers={"X-API-Key": "private-test-key"})
     assert response.status_code == 200
     assert "not acknowledged" in response.json["delivery"]

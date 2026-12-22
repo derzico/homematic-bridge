@@ -82,6 +82,7 @@ def test_health_returns_503_when_websocket_is_disconnected(flask_client, tmp_pat
     state.config_internal = {"system_state_path": str(snapshot)}
     state.conn = None
     state.adapter_registry = MagicMock()
+    state.adapter_registry.disabled.return_value = []
     state.adapter_registry.health.return_value = {"hmip": False}
 
     response = flask_client.get("/healthz")
@@ -101,6 +102,7 @@ def test_health_exposes_websocket_telemetry_when_healthy(flask_client, tmp_path)
     state.WS_LAST_ERROR = None
     state.WS_RECONNECTS = 2
     state.adapter_registry = MagicMock()
+    state.adapter_registry.disabled.return_value = []
     state.adapter_registry.health.return_value = {"hmip": True}
 
     response = flask_client.get("/healthz")

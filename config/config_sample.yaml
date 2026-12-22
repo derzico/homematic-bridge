@@ -1,6 +1,9 @@
 homematic_hcu: hcu1-E461.local
 homematic_token:
 ssl_cert_path:
+# Empfohlen: ssl_verify: true und das Zertifikat der eigenen HCU als ssl_cert_path
+# (config/hcu.crt). Ohne Prüfung kann sich ein anderes Gerät im Netz als HCU ausgeben
+# und den Token abgreifen.
 ssl_verify: false
 plugin_id: de.schnellniclas.homematic-bridge
 friendly_name:
@@ -21,10 +24,11 @@ loxone:
   aggregates: true       # hmip_home_deviceCount/unreachCount/lowBatCount/sabotageCount
   command_feedback: true # nach Steuerbefehlen hmip_<ID>_lastCmdOk 0/1 und _lastCmdCode (HTTP-Status)
   # Auswahl, was gesendet wird (alles optional; leer = alles). Wirkt auch auf /api/loxone/mapping (sent).
+  # "on" immer in Anführungszeichen: YAML liest ein nacktes on als Ja/Nein-Wert.
   filter:
     groups: true         # Gruppenwerte (hmip_group_*) senden
     diagnostics: true    # rssiDeviceValue, dutyCycle, configPending je Gerät/Gruppe
-    include_fields: []   # z.B. [on, windowOpen, smokeAlarm, actualTemperature, available]
+    include_fields: []   # z.B. ["on", windowOpen, smokeAlarm, actualTemperature, available]
     exclude_fields: []
     include_rooms: []    # Raumnamen wie in der HmIP-App
     exclude_rooms: []

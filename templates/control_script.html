@@ -1,6 +1,12 @@
 <p id="controlResult" role="status" aria-live="polite"></p>
 <script>
 const controlCsrf = {{ csrf_token | tojson }};
+const controlMessages = {
+  acknowledged: {{ _("HCU acknowledged. The displayed state updates after synchronization.") | tojson }},
+  duplicate: {{ _("Not sent again: the HCU has just acknowledged the same command.") | tojson }},
+  superseded: {{ _("Not sent: replaced by a newer command.") | tojson }},
+  partial: {{ _("Partly sent: some targets were replaced by a newer command.") | tojson }}
+};
 document.querySelectorAll('form[data-control]').forEach(form => {
   form.addEventListener('submit', async event => {
     event.preventDefault();
@@ -25,7 +31,7 @@ document.querySelectorAll('form[data-control]').forEach(form => {
         const count = Array.isArray(payload.completed) ? payload.completed.length : 0;
         throw new Error((payload.error || String(response.status)) + (count ? ' (' + count + ' ' + {{ _("already applied") | tojson }} + ')' : ''));
       }
-      result.textContent = {{ _("HCU acknowledged. The displayed state updates after synchronization.") | tojson }};
+      result.textContent = controlMessages[payload.status] || String(payload.status);
     } catch (error) { result.textContent = error.message; }
     finally { buttons.forEach(button => { button.disabled = false; }); }
   });

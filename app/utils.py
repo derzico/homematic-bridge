@@ -160,8 +160,11 @@ def _merge_group(current: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str,
     return {**current, **incoming}
 
 # --------- Public: Save + Merge ---------
-def save_system_state(msg: Dict[str, Any]) -> None:
+def save_system_state(msg: Dict[str, Any]) -> Optional[bool]:
     """
+    True = gespeichert, False = fehlgeschlagen (lokaler Stand ist unvollständig/veraltet),
+    None = nichts zu speichern.
+
     - erfolgreicher HMIP_SYSTEM_RESPONSE -> gesamten Snapshot atomar speichern
     - HMIP_SYSTEM_EVENT -> vollständige geänderte Objekte ersetzen und Entfernungen anwenden
     """
@@ -184,12 +187,12 @@ def save_system_state(msg: Dict[str, Any]) -> None:
                 snapshot = _read_snapshot()
                 if snapshot is None:
                     log.warning("Kein vorhandener Snapshot – HMIP_SYSTEM_EVENT wird ignoriert (warte auf Vollsnapshot).")
-                    return
+                    return False
 
                 body_inner = (snapshot.get("body") or {}).get("body")
                 if not isinstance(body_inner, dict):
                     log.warning("Systemzustand enthält keinen gültigen Response-Body.")
-                    return
+                    return False
 
                 devices_container, _ = _locate_devices_container(snapshot)
                 groups_container = body_inner.get("groups")
@@ -223,7 +226,7 @@ def save_system_state(msg: Dict[str, Any]) -> None:
 
                 _write_snapshot(snapshot)
                 log.debug("Systemzustand mit HCU-Events aktualisiert.")
-            return
+            return True
 
         # Andere Typen ignorieren wir still (oder debug-loggen)
         log.debug("save_system_state: Nachrichtentyp %r ignoriert.", msg_type)

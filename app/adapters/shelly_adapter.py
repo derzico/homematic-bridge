@@ -308,8 +308,14 @@ def _run_scan(
         # Vollständiges Neueinlesen ersetzt erst nach erfolgreichem Scan den Cache.
         old_cache = {} if replace_cache else {d["ip"]: d for d in load_cached()}
         new_ips = {d["ip"] for d in found}
+        found_identities = set().union(*(_identities(d) for d in found))
         for ip, old_dev in old_cache.items():
-            if ip not in new_ips:
+            if ip in new_ips:
+                continue
+            if _identities(old_dev) & found_identities:
+                log.info("Shelly hat eine neue Adresse, alter Eintrag entfernt: %s (%s)",
+                         old_dev.get("name", ip), ip)
+            else:
                 old_dev["online"] = False
                 found.append(old_dev)
                 log.warning(f"Shelly nicht mehr erreichbar: {old_dev.get('name', ip)} ({ip})")
@@ -420,6 +426,25 @@ def _save_cache_unlocked(devices: List[Dict[str, Any]]) -> None:
         except OSError:
             pass
         raise
+
+
+def _identities(device: Dict[str, Any]) -> set:
+    """Stabile, IP-unabhängige Kennungen eines Geräts (Shelly-ID und MAC)."""
+    return {(key, str(device[key]).upper()) for key in ("id", "mac") if device.get(key)}
+
+
+def unique_devices(devices: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Je Shelly-ID ein Eintrag; bei IP-Wechsel gewinnt online, dann zuletzt gesehen."""
+    best: Dict[Any, Dict[str, Any]] = {}
+
+    def rank(device: Dict[str, Any]) -> tuple:
+        return device.get("online", True) is not False, device.get("last_seen") or 0
+
+    for index, device in enumerate(devices):
+        key = device.get("id") or index
+        if key not in best or rank(device) > rank(best[key]):
+            best[key] = device
+    return list(best.values())
 
 
 def save_cache(devices: List[Dict[str, Any]]) -> None:
@@ -618,8 +643,11 @@ class ShellyAdapter(BaseAdapter):
                 and self._scan_thread is not threading.current_thread()):
             self._scan_thread.join(timeout=5)
 
+    def is_enabled(self) -> bool:
+        return bool(self._get_config().get("enabled", False))
+
     def is_connected(self) -> bool:
-        return self._get_config().get("enabled", False)
+        return self.is_enabled()
 
     def get_devices(self) -> List[Device]:
         raw_devices = load_cached()

@@ -1,0 +1,4 @@
+# Entwicklung und Tests (nicht im Produktionsimage)
+-r requirements.txt
+pytest==8.3.5
+pytest-cov==6.1.1

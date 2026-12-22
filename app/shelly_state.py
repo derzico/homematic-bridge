@@ -55,6 +55,7 @@ class ShellyStatePoller:
         self._poll_lock = threading.Lock()
         self._known: Dict[str, Optional[Dict[str, bool]]] = {}   # device_id -> relays | None
         self._last_full = None
+        self._resend = False   # letzter Versand schlug lokal fehl → nächstes Mal Vollstand
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -98,11 +99,14 @@ class ShellyStatePoller:
         devices = [d for d in self._devices()
                    if isinstance(d, dict) and loxone_udp._valid_id(d.get("id")) and d.get("ip")
                    and (only_ip is None or d.get("ip") == only_ip)]
+        # Nach IP-Wechsel kann dieselbe ID doppelt im Cache stehen: nur eine Adresse abfragen.
+        devices = shelly_mod.unique_devices(devices)
         if not devices:
             return 0
         with ThreadPoolExecutor(max_workers=min(16, len(devices))) as pool:
             results = list(pool.map(self._poll_one, devices))
         lines: List[str] = []
+        force_full = force_full or self._resend
         with self._lock:
             for device_id, relays in results:
                 previous = self._known.get(device_id, "unknown")
@@ -116,7 +120,11 @@ class ShellyStatePoller:
                     if previous is None or previous.get(channel) != on:
                         lines.append(f"{relay_variable(device_id, channel)}@{1 if on else 0}\r\n")
         if lines:
-            self._send(host, port, lines)
+            result = self._send(host, port, lines)
+            if getattr(result, "error", None):
+                self._resend = True
+            elif only_ip is None:
+                self._resend = False
         return len(lines)
 
     # ── Thread ───────────────────────────────────────────────────────────────

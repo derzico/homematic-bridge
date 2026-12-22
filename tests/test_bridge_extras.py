@@ -96,7 +96,8 @@ def test_smoke_idle_and_options_off(snapshot):
 
 def test_aggregates_pushed_only_when_changed(snapshot, monkeypatch):
     sent = []
-    monkeypatch.setattr(udp, "_send_lines", lambda host, port, lines: sent.append(list(lines)))
+    monkeypatch.setattr(udp, "_send_lines",
+                        lambda host, port, lines: sent.append(list(lines)) or udp.SendResult(1, 1))
     udp.push_system_state("h", 1, snapshot)
     sent.clear()
     assert udp.push_aggregates_if_changed("h", 1, snapshot) is False and sent == []
@@ -186,8 +187,9 @@ def test_guard_dedupes_identical_commands():
     guard = CommandGuard(clock=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
     settings = GuardSettings(dedupe_window_ms=500, min_interval_ms=0)
     args = ("LED", True, 1)
-    assert guard.admit(settings, "LED", "/p", args, None) == Decision(True)
-    guard.record("LED", "/p", args, "rid-1")
+    first = guard.admit(settings, "LED", "/p", args, None)
+    assert first == Decision(True)
+    guard.record("LED", "/p", args, "rid-1", first.seq)
     assert guard.admit(settings, "LED", "/p", args, None) == Decision(False, "duplicate", "rid-1")
     clock[0] += 0.6
     assert guard.admit(settings, "LED", "/p", args, None).send is True
@@ -199,11 +201,13 @@ def test_guard_intervening_command_invalidates_duplicate():
     on, off = ("SW", True, 1), ("SW", False, 1)
     path = "/hmip/device/control/setSwitchState"
     for args, rid in ((on, "r1"), (off, "r2")):
-        assert guard.admit(settings, "SW", path, args, None).send
-        guard.record("SW", path, args, rid)
+        decision = guard.admit(settings, "SW", path, args, None)
+        assert decision.send
+        guard.record("SW", path, args, rid, decision.seq)
     assert guard.admit(settings, "SW", path, on, None).send          # AN → AUS → AN wird gesendet
     # Anderer Kanal desselben Geräts bleibt unabhängig
-    guard.record("SW", path, ("SW", True, 2), "r3")
+    guard.record("SW", path, ("SW", True, 2), "r3",
+                 guard.admit(settings, "SW", path, ("SW", True, 2), None).seq)
     assert guard.admit(settings, "SW", path, ("SW", True, 2), None).outcome == "duplicate"
 
 
@@ -211,8 +215,8 @@ def test_guard_pending_command_invalidates_before_ack():
     guard = CommandGuard(clock=lambda: 0.0, sleep=lambda _s: None)
     settings = GuardSettings(dedupe_window_ms=500, min_interval_ms=0)
     path = "/hmip/device/control/setSwitchState"
-    guard.admit(settings, "SW", path, ("SW", True, 1), None)
-    guard.record("SW", path, ("SW", True, 1), "r1")
+    first = guard.admit(settings, "SW", path, ("SW", True, 1), None)
+    guard.record("SW", path, ("SW", True, 1), "r1", first.seq)
     assert guard.admit(settings, "SW", path, ("SW", False, 1), None).send   # AUS noch ohne ACK
     assert guard.admit(settings, "SW", path, ("SW", True, 1), None).send    # AN darf nicht verschluckt werden
 

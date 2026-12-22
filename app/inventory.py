@@ -215,10 +215,11 @@ def shelly_variables(devices: Optional[List[Dict[str, Any]]],
 
     Werte aus der letzten Statusabfrage, sonst aus dem Shelly-Cache.
     """
+    from app.adapters.shelly_adapter import unique_devices
     from app.shelly_state import relay_variable
     result = []
-    for dev in devices or []:
-        if not isinstance(dev, dict) or not lox._valid_id(dev.get("id")):
+    for dev in unique_devices([d for d in devices or [] if isinstance(d, dict)]):
+        if not lox._valid_id(dev.get("id")):
             continue
         device_id, label = dev["id"], dev.get("name")
         known = (states or {}).get(device_id, "unknown")

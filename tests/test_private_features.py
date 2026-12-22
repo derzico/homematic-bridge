@@ -425,7 +425,7 @@ def test_http_controls_acknowledge_exact_planned_commands(private_harness, path,
     response = private_harness.client.post(path, json=body, headers=private_harness.headers)
     assert response.status_code == 200
     assert response.get_json() == {"status": "acknowledged", "results": [
-        {"request_id": "fixture-request-1", "target": payload.get("deviceId") or payload.get("groupId")}]}
+        {"request_id": "fixture-request-1", "outcome": "acknowledged", "target": payload.get("deviceId") or payload.get("groupId")}]}
     private_harness.send.assert_called_once_with(private_harness.request_sender, command, command,
                                                 payload, wait_for_ack=True)
     private_harness.ack.assert_called_once_with("fixture-request-1")
@@ -554,7 +554,7 @@ def test_group_rgb_partial_failure_reports_completed_and_failed_target(private_h
                                            json={"group": "fixture-lights", "action": "rgb", "hue": 120})
     assert response.status_code == status
     result = response.get_json()
-    assert result["completed"] == [{"request_id": "fixture-request-1", "target": "fixture-rgb-a"}]
+    assert result["completed"] == [{"request_id": "fixture-request-1", "outcome": "acknowledged", "target": "fixture-rgb-a"}]
     assert result["failed_target"] == "fixture-rgb-b"
     assert result["error"] and result["failure"]["request_id"] == "fixture-request-2"
     if status == 502:
@@ -571,8 +571,8 @@ def test_group_rgb_waits_for_each_ack_and_reports_all_targets(private_harness):
                                            json={"group": "fixture-lights", "action": "rgb", "hue": 0})
     assert response.status_code == 200
     assert response.get_json()["results"] == [
-        {"request_id": "fixture-request-1", "target": "fixture-rgb-a"},
-        {"request_id": "fixture-request-2", "target": "fixture-rgb-b"}]
+        {"request_id": "fixture-request-1", "outcome": "acknowledged", "target": "fixture-rgb-a"},
+        {"request_id": "fixture-request-2", "outcome": "acknowledged", "target": "fixture-rgb-b"}]
     assert [entry[0] for entry in events.mock_calls] == ["send", "ack", "send", "ack"]
 
 

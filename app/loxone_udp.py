@@ -193,12 +193,26 @@ def update_topology(snapshot: Any) -> None:
         _topology.room_of, _topology.label_of = room_of, label_of
 
 
+# Shelly-Namen: Energiefelder enthalten selbst einen Unterstrich (power_w).
+_SHELLY_VARIABLES = (
+    re.compile(r"shelly_(?P<id>.+)_ch(?P<channel>\d+)_(?P<field>"
+               + "|".join(sorted(_SHELLY_NUMERIC_FIELDS)) + ")"),
+    re.compile(r"shelly_(?P<id>.+)_relay(?P<channel>\d+)_(?P<field>on)"),
+    re.compile(r"shelly_(?P<id>.+)_(?P<field>available)"),
+)
+
+
 def parse_variable(name: str) -> Dict[str, Optional[str]]:
-    """Zerlegt einen Variablennamen in entity/id/channel/field (Felder ohne Unterstrich)."""
+    """Zerlegt einen Variablennamen in entity/id/channel/field (HmIP-Felder ohne Unterstrich)."""
     head, _, leaf = name.rpartition("_")
     if name.startswith("bridge_"):
         return {"entity": "bridge", "id": None, "channel": None, "field": leaf}
     if name.startswith("shelly_"):
+        for pattern in _SHELLY_VARIABLES:
+            match = pattern.fullmatch(name)
+            if match:
+                return {"entity": "shelly", "id": match["id"],
+                        "channel": match.groupdict().get("channel"), "field": match["field"]}
         return {"entity": "shelly", "id": None, "channel": None, "field": leaf}
     if name.startswith("hmip_home_"):
         return {"entity": "home", "id": None, "channel": None, "field": leaf}
@@ -348,22 +362,42 @@ def _filtered(lines: Iterable[str]) -> Iterator[str]:
             yield line
 
 
-def _send_lines(host: str, port: int, lines: Iterable[str]) -> None:
+@dataclass(frozen=True)
+class SendResult:
+    """Lokales Versandergebnis; sagt nichts über den (unbestätigten) Empfang aus."""
+    sent: int = 0
+    total: int = 0
+    error: Optional[str] = None
+
+
+class LoxoneSendError(OSError):
+    """Lokaler UDP-Versand (teilweise) fehlgeschlagen."""
+
+    def __init__(self, result: SendResult) -> None:
+        super().__init__(f"UDP-Versand an Loxone fehlgeschlagen "
+                         f"({result.sent}/{result.total} Pakete gesendet): {result.error}")
+        self.sent, self.total = result.sent, result.total
+
+
+def _send_lines(host: str, port: int, lines: Iterable[str]) -> SendResult:
     if not host:
-        return
-    packets = iter(_pack_lines(_filtered(lines)))
-    first = next(packets, None)
-    if first is None:
-        return
+        return SendResult()
+    packets = list(_pack_lines(_filtered(lines)))
+    if not packets:
+        return SendResult()
+    sent = 0
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             target = (host, int(port))
-            sock.sendto(first, target)
             for packet in packets:
                 sock.sendto(packet, target)
+                sent += 1
     except Exception as e:
         # UDP ist best effort; ein Fehler darf weder WS noch Poll-Callback stoppen.
-        log.warning("UDP Push zu Loxone fehlgeschlagen (%s:%s): %s", host, port, e)
+        log.warning("UDP Push zu Loxone fehlgeschlagen (%s:%s, %d/%d Pakete): %s",
+                    host, port, sent, len(packets), e)
+        return SendResult(sent, len(packets), str(e) or type(e).__name__)
+    return SendResult(sent, len(packets))
 
 
 def _indexed_objects(container: Any) -> Iterator[tuple]:
@@ -533,7 +567,7 @@ def _system_lines(snapshot: Any) -> Iterator[str]:
         yield from _aggregate_lines(compute_aggregates(devices))
 
 
-def push_system_state(host: str, port: int, snapshot: Dict[str, Any]) -> None:
+def push_system_state(host: str, port: int, snapshot: Dict[str, Any]) -> SendResult:
     """Initial-/Resync-Push aller Kanäle, Gruppen und Home-Felder.
 
     Akzeptiert raw getSystemState, {body: state} oder erfolgreiche HCU-Response
@@ -542,7 +576,8 @@ def push_system_state(host: str, port: int, snapshot: Dict[str, Any]) -> None:
     werden vom Aufrufer ausgelöst; keine Cache-/Datei-/Gerätezugriffe hier.
     Fehlendes unreach bedeutet available@1; bool True bedeutet available@0.
     Aktualisiert zusätzlich Raum-/Labelzuordnung für loxone.filter und den
-    Stand der Sammelwerte (für push_aggregates_if_changed).
+    Stand der Sammelwerte (für push_aggregates_if_changed). Das Ergebnis meldet
+    lokale Sendefehler samt Zahl der gesendeten Pakete.
     """
     global _last_aggregates
     update_topology(snapshot)
@@ -550,7 +585,17 @@ def push_system_state(host: str, port: int, snapshot: Dict[str, Any]) -> None:
     if devices is not None:
         with _runtime_lock:
             _last_aggregates = compute_aggregates(devices)
-    _send_lines(host, port, _system_lines(snapshot))
+    result = _send_lines(host, port, _system_lines(snapshot))
+    if result.error:
+        _forget_aggregates()
+    return result
+
+
+def _forget_aggregates() -> None:
+    """Nach Sendefehler: Sammelwerte beim nächsten Anlass erneut senden."""
+    global _last_aggregates
+    with _runtime_lock:
+        _last_aggregates = None
 
 
 def push_aggregates_if_changed(host: str, port: int, snapshot: Any) -> bool:
@@ -565,8 +610,8 @@ def push_aggregates_if_changed(host: str, port: int, snapshot: Any) -> bool:
     with _runtime_lock:
         changed = counts != _last_aggregates
         _last_aggregates = counts
-    if changed:
-        _send_lines(host, port, _aggregate_lines(counts))
+    if changed and _send_lines(host, port, _aggregate_lines(counts)).error:
+        _forget_aggregates()
     return changed
 
 

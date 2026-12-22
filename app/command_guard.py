@@ -6,6 +6,9 @@
 - Pro Ziel (Gerät/Gruppe) liegt mindestens min_interval_ms zwischen zwei Befehlen.
   Kommt während der Wartezeit ein neuerer Befehl desselben Typs für dasselbe Ziel,
   gewinnt der neuere; der ältere wird als "superseded" beendet (z.B. Dimm-Rampen).
+- Jeder zugelassene Befehl erhält eine fortlaufende Nummer. Nur die Bestätigung des
+  neuesten Befehls je Ziel und Kanal dient der Duplikaterkennung; verspätete oder
+  vertauschte Bestätigungen älterer Befehle verändern sie nicht.
 - Ab duty_cycle_limit_percent (Home-Duty-Cycle der HCU, Prozent) werden nur noch
   wichtige Befehle (Alarm/Sirene) gesendet, alle anderen mit 429 abgelehnt.
 
@@ -16,7 +19,7 @@ import json
 import logging
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
 
 log = logging.getLogger("bridge-ws")
@@ -46,6 +49,7 @@ class Decision:
     send: bool
     outcome: str = "send"
     reference: Optional[str] = None  # request_id des Originals bei duplicate
+    seq: int = field(default=0, compare=False)  # Auftragsnummer für record()
 
 
 class CommandGuard:
@@ -55,10 +59,13 @@ class CommandGuard:
         self._sleep = sleep
         self._lock = threading.Lock()
         self._last_sent: Dict[str, float] = {}                         # target -> Zeitpunkt
-        # Zuletzt wirksamer Befehl je (Ziel, Kanal): (Signatur, Zeitpunkt, request_id).
-        # Nur dagegen wird dedupliziert – ein dazwischenliegender anderer Befehl
-        # (z.B. AN → AUS → AN) macht ältere Signaturen ungültig.
-        self._effective: Dict[Tuple[str, str], Tuple[str, float, str]] = {}
+        # Zuletzt bestätigter Befehl je (Ziel, Kanal): (Signatur, Zeitpunkt, request_id, Nummer).
+        # Nur dagegen wird dedupliziert, und nur solange kein neuerer Befehl zugelassen
+        # wurde (z.B. AN → AUS → AN, auch wenn AUS noch unbestätigt ist).
+        self._effective: Dict[Tuple[str, str], Tuple[str, float, str, int]] = {}
+        self._newest: Dict[Tuple[str, str], int] = {}                 # (target, kanal) -> Nummer
+        # Gruppen- und Gerätebefehle können dieselben Aktoren schalten.
+        self._newest_of_type = {True: 0, False: 0}                    # ist Gruppe -> Nummer
         self._latest_seq: Dict[Tuple[str, str, str], int] = {}        # (target, path, kanal) -> seq
         self._seq = 0
 
@@ -80,12 +87,13 @@ class CommandGuard:
             now = self._clock()
             self._prune(now, settings)
             effective = self._effective.get(state_slot)
-            if effective and effective[0] == sig and (now - effective[1]) * 1000 < settings.dedupe_window_ms:
+            if (effective and effective[0] == sig and self._is_newest(state_slot, path, effective[3])
+                    and (now - effective[1]) * 1000 < settings.dedupe_window_ms):
                 return Decision(False, "duplicate", effective[2])
-            # Ein anderer Befehl ist unterwegs: bisheriger Zustand gilt nicht mehr als wirksam
-            self._effective.pop(state_slot, None)
             self._seq += 1
             seq = self._seq
+            self._newest[state_slot] = seq
+            self._newest_of_type[is_group_command(path)] = seq
             slot = (target, path, channel_of(path, args))
             self._latest_seq[slot] = seq
             wait = 0.0
@@ -99,17 +107,25 @@ class CommandGuard:
         with self._lock:
             if self._latest_seq.get(slot) != seq:
                 return Decision(False, "superseded")
-        return Decision(True)
+        return Decision(True, seq=seq)
 
-    def record(self, target: str, path: str, args: Tuple[Any, ...], request_id: Optional[str]) -> None:
-        """Nach bestätigtem Senden: als wirksamen Befehl für (Ziel, Kanal) merken."""
+    def _is_newest(self, state_slot: Tuple[str, str], path: str, seq: int) -> bool:
+        """Kein neuerer Befehl für diesen Kanal oder über den jeweils anderen Weg (Gruppe/Gerät)."""
+        return (self._newest.get(state_slot) == seq
+                and self._newest_of_type[not is_group_command(path)] < seq)
+
+    def record(self, target: str, path: str, args: Tuple[Any, ...], request_id: Optional[str],
+               seq: int) -> None:
+        """Nach HCU-Bestätigung merken – nur, wenn seit Auftrag seq kein neuerer Befehl kam."""
+        state_slot = (target, channel_of(path, args))
         with self._lock:
-            self._effective[(target, channel_of(path, args))] = (
-                self.signature(path, args), self._clock(), request_id or "")
+            if self._is_newest(state_slot, path, seq):
+                self._effective[state_slot] = (
+                    self.signature(path, args), self._clock(), request_id or "", seq)
 
     def _prune(self, now: float, settings: GuardSettings) -> None:
         horizon = max(settings.dedupe_window_ms, settings.min_interval_ms, 1000) / 1000 * 10
-        for key in [k for k, (_, t, _) in self._effective.items() if now - t > horizon]:
+        for key in [k for k, (_, t, _, _) in self._effective.items() if now - t > horizon]:
             del self._effective[key]
 
 

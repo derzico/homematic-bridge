@@ -101,6 +101,7 @@ def test_mapping_default_page_and_compact(fake_get):
 
 def test_summary_and_template(fake_get):
     summary = json.loads(rpc("tools/call", {"name": "hmip_summary"})["result"]["content"][0]["text"])
+    assert set(summary["snapshot"]) == {"snapshot_ready", "snapshot_cached", "hcu_connected", "snapshot_age_ms"}
     assert summary["rooms"] == {"Küche": 1} and summary["loxone"]["variables_total"] == 2
     template = json.loads(rpc("tools/call", {"name": "hmip_loxone_template",
                                              "arguments": {"room": "Bad"}})["result"]["content"][0]["text"])
