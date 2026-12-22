@@ -4,7 +4,7 @@
 
 ```bash
 # Abhängigkeiten installieren
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 
 # Tests ausführen
 python -m pytest tests/ -v
@@ -122,6 +122,13 @@ Version 1.22: Shelly-Relaiszustand per UDP (`app/shelly_state.py`,
 `ShellyStatePoller` in `RuntimeServices`, `shelly.state_poll_seconds`),
 `shelly_<ID>_relay<N>_on` / `_available` auch in Mapping und Vorlage.
 Details unter `docs/releases/1.22.0.md`.
+
+Version 1.23: Korrekturen aus dem Codex-Prüfbericht. `/hmipAlarm` nur noch `on` oder
+`mode` on/off/clear; `CommandGuard.record()` braucht die Auftragsnummer aus `admit()`;
+`save_system_state()` liefert False bei Fehlern (→ neuer Vollsnapshot);
+`loxone_udp._send_lines()` liefert `SendResult`; abgeschaltete Adapter über
+`is_enabled()`. Tests in `tests/test_robustness_review.py`.
+Details unter `docs/releases/1.23.0.md`.
 
 ## Konventionen
 

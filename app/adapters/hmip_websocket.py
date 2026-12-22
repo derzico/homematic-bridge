@@ -68,12 +68,11 @@ def _wait_for_ack(req_id: str, timeout: Optional[float] = None) -> Optional[Dict
     if meta is None:
         return None
 
-    acknowledged = meta["event"].wait(
-        timeout=state.ACK_TIMEOUT_SEC if timeout is None else timeout
-    )
+    meta["event"].wait(timeout=state.ACK_TIMEOUT_SEC if timeout is None else timeout)
     with state.pending_lock:
         state.pending.pop(req_id, None)
-    return meta.get("response") if acknowledged else None
+        # Unter der Sperre lesen: eine Antwort genau beim Timeout zählt noch.
+        return meta.get("response")
 
 
 def _send_tracked(
@@ -131,11 +130,15 @@ def _cleanup_pending() -> None:
 
 
 def _fail_all_pending(message: str) -> None:
-    """Weckt ACK-Waiter bei Verbindungsabbruch und verwirft asynchrone Requests."""
+    """Weckt ACK-Waiter bei Verbindungsabbruch und verwirft asynchrone Requests.
+
+    Bereits eingetroffene, noch nicht abgeholte Antworten bleiben erhalten.
+    """
     with state.pending_lock:
         for rid, meta in list(state.pending.items()):
             if meta.get("wait_for_ack"):
-                meta["response"] = {"body": {"code": 503, "message": message}}
+                if meta.get("response") is None:
+                    meta["response"] = {"body": {"code": 503, "message": message}}
                 meta["event"].set()
             else:
                 state.pending.pop(rid, None)
@@ -200,6 +203,8 @@ def _connection_options():
     cert_path  = config.get("ssl_cert_path")
 
     if ssl_verify and cert_path:
+        # Das selbstsignierte HCU-Zertifikat ist gerätespezifisch und enthält keinen
+        # Hostnamen (kein SAN). Vertraut wird genau diesem Zertifikat, nicht dem Namen.
         sslopt = {"cert_reqs": ssl.CERT_REQUIRED, "ca_certs": cert_path, "check_hostname": False}
         log.info("[SSL] Zertifikatspfad verwendet: %s", cert_path)
     elif ssl_verify:
@@ -238,6 +243,10 @@ def ws_loop() -> None:
             deadline = time.monotonic() + SNAPSHOT_TIMEOUT
             attempts = 1
             initial_forwarded = False
+            has_snapshot = False
+            # Ein Event konnte nicht gespeichert werden, während bereits eine Snapshot-Anfrage
+            # lief: deren Antwort kann älter als das Event sein und genügt daher nicht.
+            snapshot_outdated = False
 
             while not state.stop_event.is_set():
                 if deadline is not None and time.monotonic() >= deadline:
@@ -292,8 +301,9 @@ def ws_loop() -> None:
                                     if save_system_state(msg_data) is False:
                                         raise OSError("HCU-Snapshot konnte nicht gespeichert werden")
                                     update_topology(msg_data)
-                                    state.WS_READY = True
-                                    if not initial_forwarded:
+                                    has_snapshot = True
+                                    state.WS_READY = not snapshot_outdated
+                                    if state.WS_READY and not initial_forwarded:
                                         if state.runtime_services is not None and state.LOXONE_HOST:
                                             try:
                                                 state.runtime_services.sync_snapshot(msg_data)
@@ -304,6 +314,10 @@ def ws_loop() -> None:
                                         probe = None
                                         deadline = None
                                     attempts = 0
+                                    if snapshot_outdated and probe is None:
+                                        snapshot_outdated = False
+                                        probe = _send_tracked(send_get_system_state, "/hmip/home/getSystemState")
+                                        deadline = time.monotonic() + SNAPSHOT_TIMEOUT
                                     log.info("getSystemState → Snapshot gespeichert (code=200)")
                                 else:
                                     log.warning(
@@ -342,10 +356,22 @@ def ws_loop() -> None:
                             send_config_update_response(state.conn, msg_data.get("id"), status, feedback)
 
                     elif msg_type == "HMIP_SYSTEM_EVENT":
-                        save_system_state(msg_data)
+                        saved = save_system_state(msg_data) is not False
+                        # Das Event selbst ist aktuell und geht unabhängig vom Speichern an Loxone.
                         push_event_devices(state.LOXONE_HOST, state.LOXONE_UDP_PORT, msg_data)
-                        if state.LOXONE_HOST:
-                            _push_event_aggregates(msg_data)
+                        if saved:
+                            if state.LOXONE_HOST:
+                                _push_event_aggregates(msg_data)
+                        elif has_snapshot:
+                            log.warning("HCU-Event nicht gespeichert; Datenstand veraltet, "
+                                        "neuer Vollsnapshot wird angefordert.")
+                            state.WS_READY = False
+                            initial_forwarded = False  # nach Wiederherstellung voll abgleichen
+                            if probe is None:
+                                probe = _send_tracked(send_get_system_state, "/hmip/home/getSystemState")
+                                deadline = time.monotonic() + SNAPSHOT_TIMEOUT
+                            else:
+                                snapshot_outdated = True
 
                     else:
                         log.debug("Unbehandelter Nachrichtentyp: %r", msg_type)

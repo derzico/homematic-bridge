@@ -120,7 +120,10 @@ def validate_config(config: dict) -> List[str]:
                         values = filt.get(key)
                         if values is not None and (not isinstance(values, list)
                                                    or not all(isinstance(v, str) for v in values)):
-                            errors.append(f"'loxone.filter.{key}' muss eine Liste von Strings sein")
+                            hint = (" (on/off/yes/no in Anführungszeichen setzen, z.B. \"on\")"
+                                    if isinstance(values, list) and any(isinstance(v, bool) for v in values)
+                                    else "")
+                            errors.append(f"'loxone.filter.{key}' muss eine Liste von Strings sein{hint}")
 
     # Sicherheit: Nur-Lese-Key und IP-Freigabe für Steuerbefehle
     _check_type(errors, config, "api_key_readonly", str)

@@ -133,6 +133,8 @@ def tool_summary(_args: Dict[str, Any]) -> Any:
     variables = mapping.get("variables", [])
     devices = inventory.get("devices", [])
     return {
+        "snapshot": {key: inventory.get(key) for key in (
+            "snapshot_ready", "snapshot_cached", "hcu_connected", "snapshot_age_ms")},
         "counts": inventory.get("counts"),
         "rooms": {r.get("label"): len(r.get("devices", [])) for r in inventory.get("rooms", [])},
         "devices_without_room": sum(1 for d in devices if not d.get("room")),

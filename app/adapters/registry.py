@@ -63,5 +63,9 @@ class AdapterRegistry:
         return None
 
     def health(self) -> Dict[str, bool]:
-        """Gibt den Verbindungsstatus aller Adapter zurück."""
-        return {a.name: a.is_connected() for a in self._adapters.values()}
+        """Gibt den Verbindungsstatus aller aktivierten Adapter zurück."""
+        return {a.name: a.is_connected() for a in self._adapters.values() if a.is_enabled()}
+
+    def disabled(self) -> List[str]:
+        """Namen registrierter, aber per Konfiguration abgeschalteter Adapter."""
+        return [a.name for a in self._adapters.values() if not a.is_enabled()]

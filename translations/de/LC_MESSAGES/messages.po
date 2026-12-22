@@ -217,6 +217,18 @@ msgstr "Bitte erneut anmelden."
 msgid "already applied"
 msgstr "bereits übernommen"
 
+#: templates/control_script.html
+msgid "Not sent again: the HCU has just acknowledged the same command."
+msgstr "Nicht erneut gesendet: Die HCU hat denselben Befehl gerade erst bestätigt."
+
+#: templates/control_script.html
+msgid "Not sent: replaced by a newer command."
+msgstr "Nicht gesendet: durch einen neueren Befehl ersetzt."
+
+#: templates/control_script.html
+msgid "Partly sent: some targets were replaced by a newer command."
+msgstr "Teilweise gesendet: Einige Ziele wurden durch einen neueren Befehl ersetzt."
+
 #: templates/control_script.html:28
 msgid "HCU acknowledged. The displayed state updates after synchronization."
 msgstr "HCU hat bestätigt. Die Anzeige aktualisiert sich nach der Synchronisierung."

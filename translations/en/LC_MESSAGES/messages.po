@@ -215,6 +215,18 @@ msgstr "Please sign in again."
 msgid "already applied"
 msgstr "already applied"
 
+#: templates/control_script.html
+msgid "Not sent again: the HCU has just acknowledged the same command."
+msgstr "Not sent again: the HCU has just acknowledged the same command."
+
+#: templates/control_script.html
+msgid "Not sent: replaced by a newer command."
+msgstr "Not sent: replaced by a newer command."
+
+#: templates/control_script.html
+msgid "Partly sent: some targets were replaced by a newer command."
+msgstr "Partly sent: some targets were replaced by a newer command."
+
 #: templates/control_script.html:28
 msgid "HCU acknowledged. The displayed state updates after synchronization."
 msgstr "HCU acknowledged. The displayed state updates after synchronization."

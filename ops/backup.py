@@ -27,6 +27,7 @@ PREFIX = "bridge-backup-"
 NAME = re.compile(r"bridge-backup-\d{8}T\d{6}Z-[0-9a-f]{8}\.tar\.gz\Z")
 EXCLUDED_DIRS = {".git", ".venv", "logs", "__pycache__", ".pytest_cache", "htmlcov", ".claude", ".codex", ".agents"}
 EXCLUDED_FILES = {".DS_Store", ".coverage"}
+REQUIRED_FILES = ("main.py", "config/config.yaml")
 
 
 class BackupError(Exception):
@@ -38,9 +39,15 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _raise(error):
+    raise error
+
+
 def _files(root):
     result = []
-    for directory, dirs, names in os.walk(root, followlinks=False):
+    # os.walk skips unreadable directories by default; an incomplete file list
+    # must abort the backup instead of being verified against itself.
+    for directory, dirs, names in os.walk(root, followlinks=False, onerror=_raise):
         dirs[:] = sorted(d for d in dirs if d not in EXCLUDED_DIRS)
         for directory_name in dirs:
             if (Path(directory) / directory_name).is_symlink():
@@ -52,6 +59,9 @@ def _files(root):
             if not stat.S_ISREG(path.lstat().st_mode):
                 raise BackupError("Non-regular installation files are not supported")
             result.append(path)
+    found = {path.relative_to(root).as_posix() for path in result}
+    if not found.issuperset(REQUIRED_FILES):
+        raise BackupError("Required installation files are missing")
     return result
 
 
@@ -119,7 +129,7 @@ def _runtime(container):
         # Never persist other environment variables, process stderr or raw inspect.
         values = json.loads(env.stdout) or []
         commit = next((v.split("=", 1)[1] for v in values if v.startswith("BRIDGE_BUILD_SHA=")), "unknown")
-        if not re.fullmatch(r"[0-9a-f]{40}|unknown", commit):
+        if not re.fullmatch(r"[0-9a-f]{7,40}|unknown", commit):
             commit = "unknown"
         return {"image": image if re.fullmatch(r"sha256:[0-9a-f]{64}", image) else "unknown", "build_commit": commit}
     except (OSError, subprocess.SubprocessError, ValueError):

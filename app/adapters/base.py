@@ -110,6 +110,10 @@ class BaseAdapter(ABC):
     def is_connected(self) -> bool:
         """Gibt True zurück wenn der Adapter betriebsbereit ist."""
 
+    def is_enabled(self) -> bool:
+        """False, wenn der Adapter per Konfiguration abgeschaltet ist (kein Fehlerzustand)."""
+        return True
+
     @abstractmethod
     def get_devices(self) -> List[Device]:
         """Gibt alle bekannten Geräte als einheitliche Device-Objekte zurück."""

@@ -146,6 +146,7 @@ def client(flask_client, tmp_path, snapshot, monkeypatch):
     monkeypatch.setattr(shelly_mod, "load_cached", lambda: [])
     send = Mock()
     monkeypatch.setattr(state, "conn", send)
+    monkeypatch.setattr(state, "WS_READY", True)
     return flask_client, send
 
 

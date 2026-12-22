@@ -11,7 +11,7 @@ import yaml
 import app.state as state
 from app.controls import system_body
 from app.energy import EnergyCollector
-from app.loxone_udp import push_heartbeat, push_shelly_energy, push_system_state
+from app.loxone_udp import LoxoneSendError, push_heartbeat, push_shelly_energy, push_system_state
 from app.utils import _atomic_write
 
 log = logging.getLogger("bridge-ws")
@@ -26,6 +26,7 @@ class RuntimeServices:
         self._thread = None
         self.last_sync_at = None
         self.last_sync_error = None
+        self.last_sync_packets = None
         self.heartbeat_counter = 0
         self.energy = EnergyCollector(config=self.effective_config, on_sample=self.forward_energy)
         from app.shelly_state import ShellyStatePoller
@@ -100,9 +101,14 @@ class RuntimeServices:
             if snapshot is None:
                 path = state.config_internal.get("system_state_path", "data/system_state.json")
                 snapshot = json.loads(Path(path).read_text())
+                if not state.WS_READY:
+                    raise ValueError("HCU-Snapshot ist veraltet")
             if not isinstance(system_body(snapshot).get("devices"), (dict, list)):
                 raise ValueError("Kein gültiger Vollsnapshot")
-            push_system_state(host, loxone.get("udp_port", 7777), snapshot)
+            result = push_system_state(host, loxone.get("udp_port", 7777), snapshot)
+            if result.error:
+                raise LoxoneSendError(result)
+            self.last_sync_packets = result.sent
             self.last_sync_at = time.time()
             self.last_sync_error = None
             return self.last_sync_at

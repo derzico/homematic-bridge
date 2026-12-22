@@ -74,6 +74,24 @@ def get_ssl_verify_options(config, log):
         log.warning("[SSL] Verbindung ohne Zertifikatsprüfung (unsicher)")
         return False
 
+class _PinnedCertificateAdapter(requests.adapters.HTTPAdapter):
+    """Prüft gegen das hinterlegte HCU-Zertifikat, aber ohne Hostnamenvergleich.
+
+    Das selbstsignierte HCU-Zertifikat enthält keinen Hostnamen (kein SAN); die
+    WebSocket-Verbindung verhält sich genauso.
+    """
+
+    def init_poolmanager(self, *args, **kwargs) -> None:
+        super().init_poolmanager(*args, assert_hostname=False, **kwargs)
+
+
+def _post(url: str, payload: dict, verify) -> requests.Response:
+    with requests.Session() as session:
+        if isinstance(verify, str):
+            session.mount("https://", _PinnedCertificateAdapter())
+        return session.post(url, headers=HEADERS, json=payload, verify=verify, timeout=10)
+
+
 def request_token(hcu_host, code, log, verify):
     url = f"https://{hcu_host}:6969/hmip/auth/requestConnectApiAuthToken"
     payload = {
@@ -82,7 +100,7 @@ def request_token(hcu_host, code, log, verify):
         "friendlyName": FRIENDLY_NAME
     }
     try:
-        response = requests.post(url, headers=HEADERS, json=payload, verify=verify, timeout=10)
+        response = _post(url, payload, verify)
         if response.status_code == 200:
             data = response.json()
             if 'authToken' in data:
@@ -103,7 +121,7 @@ def confirm_token(hcu_host, code, token, log, verify):
         "authToken": token
     }
     try:
-        response = requests.post(url, headers=HEADERS, json=payload, verify=verify, timeout=10)
+        response = _post(url, payload, verify)
         if response.status_code == 200:
             data = response.json()
             if 'clientId' in data:

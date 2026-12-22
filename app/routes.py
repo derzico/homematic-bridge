@@ -8,7 +8,8 @@ import logging
 import math
 import os
 import time
-from typing import Any, Dict, Optional
+from functools import wraps
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
 import yaml
@@ -27,7 +28,7 @@ from app.adapters.hmip_messages import (send_hmip_set_dim_level,
 from app.adapters.hmip_messages import send_hmip_set_watering_switch
 from app.adapters.hmip_messages import send_hmip_request
 from app.controls import ControlError, plan_control
-from app.adapters.hmip_websocket import _send_tracked, _wait_for_ack
+from app.adapters.hmip_websocket import CONNECTION_FIELDS, _send_tracked, _wait_for_ack
 from app.auth import (_ensure_api_key, _ensure_readonly_key, apply_security_config, generate_csrf_token,
                       require_api_key, require_csrf, require_read_key, require_web_auth)
 from app.utils import _find_device_in_list, _locate_devices_container
@@ -137,6 +138,15 @@ def _snapshot_is_valid(snapshot) -> bool:
     return isinstance(system, dict) and isinstance(system.get("devices"), (dict, list))
 
 
+def _snapshot_status(snapshot: Any) -> Dict[str, Any]:
+    """Trennt gespeicherten Stand (cached) von Verbindung und Bereitschaft der laufenden Sitzung."""
+    cached, connected = _snapshot_is_valid(snapshot), state.conn is not None
+    return {"snapshot_ready": cached and connected and state.WS_READY,
+            "snapshot_cached": cached,
+            "hcu_connected": connected,
+            "snapshot_age_ms": _snapshot_age_ms(state.config_internal.get("system_state_path", ""))}
+
+
 def _safe_redirect_target(target: Optional[str]) -> str:
     """Normalisiert Redirect-Ziele auf interne Pfade."""
     if not target:
@@ -156,8 +166,7 @@ def _safe_redirect_target(target: Optional[str]) -> str:
 def _apply_runtime_config(parsed: Dict[str, Any]) -> None:
     """Übernimmt runtime-relevante Config-Werte nach dem Speichern."""
     with state.config_lock:
-        connection_fields = ("homematic_hcu", "homematic_token", "plugin_id", "ssl_verify", "ssl_cert_path")
-        reconnect = any(state.config.get(key) != parsed.get(key) for key in connection_fields)
+        reconnect = any(state.config.get(key) != parsed.get(key) for key in CONNECTION_FIELDS)
         state.config = parsed
         _lox = parsed.get("loxone") or {}
         state.LOXONE_HOST = _lox.get("miniserver_ip") or ""
@@ -337,11 +346,40 @@ def _send_hmip_command(send_func, path: str, *args):
             }), 429, {"Retry-After": "60"})
         return f"{decision.outcome}:{decision.reference or ''}", None
 
-    rid, error = _send_hmip_command_raw(send_func, path, *args)
+    guard, seq = command_guard.guard, decision.seq
+
+    @wraps(send_func, updated=())
+    def send_in_order(connection, *send_args, **kwargs):
+        # Läuft in _send_tracked unter send_lock: Nummer entspricht der Sendereihenfolge.
+        nonlocal seq
+        seq = guard.transmitting(target, path, args)
+        return send_func(connection, *send_args, **kwargs)
+
+    rid, error = _send_hmip_command_raw(send_in_order, path, *args)
     if error is None:
-        command_guard.guard.record(target, path, args, rid)
+        guard.record(target, path, args, rid, seq)
     _command_feedback(target, path, error is None, 200 if error is None else error[1])
     return rid, error
+
+
+def _command_outcome(request_id: Optional[str]) -> str:
+    """acknowledged (HCU bestätigt), duplicate (gleicher Befehl gerade bestätigt), superseded (nicht gesendet)."""
+    prefix, separator, _ = (request_id or "").partition(":")
+    return prefix if separator and prefix in ("duplicate", "superseded") else "acknowledged"
+
+
+def _overall_outcome(outcomes: Any) -> str:
+    """Gesamtstatus aus den Einzelergebnissen; partial = nur ein Teil wurde gesendet."""
+    kinds = set(outcomes)
+    if "superseded" in kinds:
+        return "superseded" if len(kinds) == 1 else "partial"
+    return "duplicate" if kinds == {"duplicate"} else "acknowledged"
+
+
+def _command_response(status_text: str, request_id: Optional[str], **extra: Any):
+    """Erfolgsantwort der Einzelbefehl-Routen inklusive outcome."""
+    return jsonify({"status": status_text, "request_id": request_id,
+                    "outcome": _command_outcome(request_id), **extra}), 200
 
 
 def _send_hmip_command_raw(send_func, path: str, *args):
@@ -394,8 +432,9 @@ def _execute_control(kind):
             return jsonify({"error": response.get_json()["error"], "completed": results,
                             "failed_target": payload.get("deviceId") or payload.get("groupId"),
                             "failure": response.get_json()}), status
-        results.append({"request_id": rid, "target": payload.get("deviceId") or payload.get("groupId")})
-    return jsonify({"status": "acknowledged", "results": results}), 200
+        results.append({"request_id": rid, "outcome": _command_outcome(rid),
+                        "target": payload.get("deviceId") or payload.get("groupId")})
+    return jsonify({"status": _overall_outcome(r["outcome"] for r in results), "results": results}), 200
 
 
 @bp.post("/hmipShutter")
@@ -477,9 +516,12 @@ def _resync_response():
         return jsonify({"error": "Hintergrunddienste nicht gestartet"}), 503
     try:
         at = state.runtime_services.sync_snapshot()
+    except loxone_udp.LoxoneSendError as error:
+        return jsonify({"error": str(error), "packets_sent": error.sent, "packets_total": error.total}), 502
     except (ValueError, OSError) as error:
         return jsonify({"error": str(error)}), 409
-    return jsonify({"status": "sent", "sent_at": at, "delivery": "UDP is not acknowledged"})
+    return jsonify({"status": "sent", "sent_at": at, "delivery": "UDP is not acknowledged",
+                    "packets_sent": state.runtime_services.last_sync_packets})
 
 
 @bp.post("/api/loxone/resync")
@@ -509,7 +551,7 @@ def inventory_api():
     from app.inventory import build_inventory
     snapshot = _load_snapshot()
     result = build_inventory(snapshot, shelly_mod.load_cached())
-    result["snapshot_ready"] = _snapshot_is_valid(snapshot)
+    result.update(_snapshot_status(snapshot))
     return jsonify(result)
 
 
@@ -557,7 +599,7 @@ def loxone_mapping_api():
         "miniserver_configured": bool(host),
         "udp_port": port,
         "format": "variable@value CRLF, Virtual UDP Input; command = Loxone-Befehlserkennung",
-        "snapshot_ready": _snapshot_is_valid(snapshot),
+        **_snapshot_status(snapshot),
         "total": len(variables),
         "offset": offset,
         "count": len(page),
@@ -599,6 +641,8 @@ def _diagnostic_data():
                        "shelly_cached": len(shelly_mod.load_cached())},
             "loxone": {"configured": bool(state.LOXONE_HOST),
                        "last_snapshot_sent_at": services.last_sync_at if services else None,
+                       "last_sync_packets": services.last_sync_packets if services else None,
+                       "last_sync_error": services.last_sync_error if services else None,
                        "heartbeat_counter": services.heartbeat_counter if services else None,
                        "filter_active": loxone_udp.get_options().filtered,
                        "delivery": "UDP, no acknowledgement"},
@@ -636,7 +680,7 @@ def _do_switch(device_id: Optional[str], on: Optional[bool], channel_index: Any)
     )
     if error:
         return error
-    return jsonify({"status": f"{device_id}: {'ON' if on else 'OFF'}", "request_id": rid}), 200
+    return _command_response(f"{device_id}: {'ON' if on else 'OFF'}", rid)
 
 
 @bp.post("/hmipSwitch")
@@ -675,7 +719,7 @@ def hmip_dimmer_post():
     )
     if error:
         return error
-    return jsonify({"status": f"{device_id}: dimLevel={dim_level}%", "request_id": rid}), 200
+    return _command_response(f"{device_id}: dimLevel={dim_level}%", rid)
 
 
 # ── API: RGB ──────────────────────────────────────────────────────────────────
@@ -738,8 +782,8 @@ def _loxone_light(device_id: str, channel_index: int, value: Any):
         if error:
             return error
         results.append(rid)
-    return jsonify({"status": f"{device_id}: {decoded['kelvin']}K dim={decoded['brightness']}%",
-                    "request_id": results[0] if results else None}), 200
+    return _command_response(f"{device_id}: {decoded['kelvin']}K dim={decoded['brightness']}%",
+                             results[0] if results else None)
 
 
 def _switch_off(device_id: str, channel_index: int):
@@ -749,7 +793,7 @@ def _switch_off(device_id: str, channel_index: int):
     )
     if error:
         return error
-    return jsonify({"status": f"{device_id}: off", "request_id": rid}), 200
+    return _command_response(f"{device_id}: off", rid)
 
 
 def _send_rgb(device_id: str, channel_index: int, r: float, g: float, b: float):
@@ -763,7 +807,7 @@ def _send_rgb(device_id: str, channel_index: int, r: float, g: float, b: float):
         )
         if error:
             return error
-        return jsonify({"status": f"{device_id}: off", "request_id": rid}), 200
+        return _command_response(f"{device_id}: off", rid)
     rid, error = _send_hmip_command(
         send_hmip_set_hue_saturation_dim_level,
         "/hmip/device/control/setHueSaturationDimLevel",
@@ -771,43 +815,54 @@ def _send_rgb(device_id: str, channel_index: int, r: float, g: float, b: float):
     )
     if error:
         return error
-    return jsonify({"status": f"{device_id}: hue={hue}° sat={saturation} dim={dim_level}", "request_id": rid}), 200
+    return _command_response(f"{device_id}: hue={hue}° sat={saturation} dim={dim_level}", rid)
 
 
 # ── API: Alarm (Rauchmelder als Sirene) ───────────────────────────────────────
 
-def _find_alarm_switching_group(snap: Dict[str, Any]) -> Optional[str]:
-    """Ermittelt die von der HCU angelegte ALARM_SWITCHING-Gruppe."""
-    outer_body = snap.get("body") or {}
-    nested_body = outer_body.get("body") if isinstance(outer_body, dict) else None
-    system = nested_body if isinstance(nested_body, dict) else outer_body
-    if not isinstance(system, dict):
+_ALARM_MODES = {"on": True, "off": False, "clear": False}
+
+
+def _alarm_switching_groups(snap: Any) -> List[Dict[str, Any]]:
+    """Kandidaten für die Sirenengruppe als [{id, label}].
+
+    Die explizite SIREN-Zuordnung der HCU hat Vorrang; sonst alle
+    ALARM_SWITCHING-Gruppen. Mehr als ein Eintrag bedeutet mehrdeutig.
+    """
+    from app.controls import indexed, system_body
+    system = system_body(snap)
+    groups = {gid: g for gid, g in indexed(system.get("groups")).items() if isinstance(g, dict)}
+
+    def entry(group_id: str) -> Dict[str, Any]:
+        return {"id": group_id, "label": groups.get(group_id, {}).get("label")}
+
+    home = system.get("home")
+    functional_homes = home.get("functionalHomes") if isinstance(home, dict) else None
+    assigned = set()
+    for functional_home in indexed(functional_homes).values():
+        security = functional_home.get("securitySwitchingGroups") if isinstance(functional_home, dict) else None
+        siren = security.get("SIREN") if isinstance(security, dict) else None
+        if isinstance(siren, str) and siren:
+            assigned.add(siren)
+    if assigned:
+        return [entry(group_id) for group_id in sorted(assigned)]
+    return [entry(group_id) for group_id in sorted(groups)
+            if groups[group_id].get("type") == "ALARM_SWITCHING"]
+
+
+def _requested_alarm_state(data: Dict[str, Any]) -> Optional[bool]:
+    """on/off aus 'on' und 'mode'; None bei fehlender, unbekannter oder widersprüchlicher Angabe.
+
+    Die HCU-Gruppe kennt nur ein/aus. Test- oder Signalarten (test, optical,
+    acoustic, both) würden die volle Sirene auslösen und werden daher abgelehnt.
+    """
+    on = data.get("on") if isinstance(data.get("on"), bool) else None
+    if "mode" not in data:
+        return on
+    mode = _ALARM_MODES.get(str(data["mode"]).strip().lower())
+    if mode is None or (on is not None and on != mode):
         return None
-
-    home = system.get("home") or {}
-    functional_homes = home.get("functionalHomes") or {}
-    if isinstance(functional_homes, dict):
-        for functional_home in functional_homes.values():
-            if not isinstance(functional_home, dict):
-                continue
-            security_groups = functional_home.get("securitySwitchingGroups") or {}
-            siren_group = security_groups.get("SIREN") if isinstance(security_groups, dict) else None
-            if isinstance(siren_group, str) and siren_group:
-                return siren_group
-
-    groups = system.get("groups") or {}
-    if isinstance(groups, dict):
-        candidates = groups.values()
-    elif isinstance(groups, list):
-        candidates = groups
-    else:
-        candidates = []
-    for group in candidates:
-        if isinstance(group, dict) and group.get("type") == "ALARM_SWITCHING":
-            group_id = group.get("id")
-            if isinstance(group_id, str) and group_id:
-                return group_id
-    return None
+    return mode
 
 
 @bp.post("/hmipAlarm")
@@ -818,22 +873,21 @@ def hmip_alarm_post():
         return jsonify({"error": "WebSocket nicht verbunden"}), 503
 
     data = request.get_json(silent=True, force=True) or {}
-    on = data.get("on")
-    if not isinstance(on, bool):
-        mode = str(data.get("mode", "")).lower()
-        if mode in {"on", "optical", "acoustic", "both", "test"}:
-            on = True
-        elif mode in {"off", "clear"}:
-            on = False
-        else:
-            return jsonify({"error": "Pflichtfeld: on (bool) oder mode (on/off)"}), 400
+    on = _requested_alarm_state(data)
+    if on is None:
+        log.warning("Alarmbefehl abgelehnt: on=%r, mode=%r", data.get("on"), data.get("mode"))
+        return jsonify({"error": "on (bool) oder mode (on/off/clear) erforderlich; Test- und Signalmodi "
+                                 "werden nicht unterstützt, da sie die Sirene regulär auslösen würden"}), 400
 
     group_id = data.get("group") or data.get("groupId")
     if group_id is not None and (not isinstance(group_id, str) or not group_id.strip()):
         return jsonify({"error": "group muss eine nicht-leere String-ID sein"}), 400
     if not group_id:
-        snapshot = _load_snapshot()
-        group_id = _find_alarm_switching_group(snapshot) if snapshot else None
+        candidates = _alarm_switching_groups(_load_snapshot())
+        if len(candidates) > 1:
+            return jsonify({"error": "Mehrere Sirenengruppen gefunden – bitte group angeben",
+                            "candidates": candidates}), 409
+        group_id = candidates[0]["id"] if candidates else None
     if not group_id:
         return jsonify({"error": "Keine ALARM_SWITCHING-Gruppe im Snapshot gefunden"}), 404
 
@@ -844,12 +898,8 @@ def hmip_alarm_post():
     )
     if error:
         return error
-    return jsonify({
-        "status": "on" if on else "off",
-        "group": group_id,
-        "request_id": rid,
-        "info": "Signalart und Laufzeit entsprechen der HCU-Gruppenkonfiguration",
-    }), 200
+    return _command_response("on" if on else "off", rid, group=group_id,
+                             info="Signalart und Laufzeit entsprechen der HCU-Gruppenkonfiguration")
 
 
 # ── API: Thermostat ────────────────────────────────────────────────────────────
@@ -886,7 +936,7 @@ def hmip_thermostat_post():
     )
     if error:
         return error
-    return jsonify({"status": f"{group_id}: setpoint={temperature:.1f}°C", "request_id": rid}), 200
+    return _command_response(f"{group_id}: setpoint={temperature:.1f}°C", rid)
 
 
 # ── API: Bewässerung ───────────────────────────────────────────────────────────
@@ -936,10 +986,7 @@ def hmip_irrigation_post():
     )
     if error:
         return error
-    return jsonify({
-        "status": f"{device_id}: {'geöffnet' if on else 'geschlossen'}",
-        "request_id": rid,
-    }), 200
+    return _command_response(f"{device_id}: {'geöffnet' if on else 'geschlossen'}", rid)
 
 
 # ── API: State ────────────────────────────────────────────────────────────────
@@ -1207,9 +1254,9 @@ def healthz():
             1 for meta in state.pending.values() if meta.get("response") is None
         )
 
-    adapter_health = (
-        state.adapter_registry.health() if state.adapter_registry is not None else {}
-    )
+    registry = state.adapter_registry
+    adapter_health = registry.health() if registry is not None else {}
+    adapters_disabled = registry.disabled() if registry is not None else []
 
     if not ws_connected:
         status = "degraded"
@@ -1227,6 +1274,7 @@ def healthz():
         "devices_count":   devices_count,
         "pending_requests": pending_count,
         "adapters":         adapter_health,
+        "adapters_disabled": adapters_disabled,
         "ws_connected_at":  state.WS_CONNECTED_AT,
         "ws_last_message_at": state.WS_LAST_MESSAGE_AT,
         "ws_last_error":    state.WS_LAST_ERROR,
