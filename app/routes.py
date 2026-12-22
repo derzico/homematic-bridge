@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import time
+from functools import wraps
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
@@ -345,9 +346,18 @@ def _send_hmip_command(send_func, path: str, *args):
             }), 429, {"Retry-After": "60"})
         return f"{decision.outcome}:{decision.reference or ''}", None
 
-    rid, error = _send_hmip_command_raw(send_func, path, *args)
+    guard, seq = command_guard.guard, decision.seq
+
+    @wraps(send_func, updated=())
+    def send_in_order(connection, *send_args, **kwargs):
+        # Läuft in _send_tracked unter send_lock: Nummer entspricht der Sendereihenfolge.
+        nonlocal seq
+        seq = guard.transmitting(target, path, args)
+        return send_func(connection, *send_args, **kwargs)
+
+    rid, error = _send_hmip_command_raw(send_in_order, path, *args)
     if error is None:
-        command_guard.guard.record(target, path, args, rid, decision.seq)
+        guard.record(target, path, args, rid, seq)
     _command_feedback(target, path, error is None, 200 if error is None else error[1])
     return rid, error
 

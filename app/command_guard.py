@@ -6,8 +6,9 @@
 - Pro Ziel (Gerät/Gruppe) liegt mindestens min_interval_ms zwischen zwei Befehlen.
   Kommt während der Wartezeit ein neuerer Befehl desselben Typs für dasselbe Ziel,
   gewinnt der neuere; der ältere wird als "superseded" beendet (z.B. Dimm-Rampen).
-- Jeder zugelassene Befehl erhält eine fortlaufende Nummer. Nur die Bestätigung des
-  neuesten Befehls je Ziel und Kanal dient der Duplikaterkennung; verspätete oder
+- Jeder Befehl erhält beim Zulassen und erneut beim tatsächlichen Senden eine
+  fortlaufende Nummer (parallele Befehle können sich überholen). Nur die Bestätigung des
+  zuletzt gesendeten Befehls je Ziel und Kanal dient der Duplikaterkennung; verspätete oder
   vertauschte Bestätigungen älterer Befehle verändern sie nicht.
 - Ab duty_cycle_limit_percent (Home-Duty-Cycle der HCU, Prozent) werden nur noch
   wichtige Befehle (Alarm/Sirene) gesendet, alle anderen mit 429 abgelehnt.
@@ -90,10 +91,7 @@ class CommandGuard:
             if (effective and effective[0] == sig and self._is_newest(state_slot, path, effective[3])
                     and (now - effective[1]) * 1000 < settings.dedupe_window_ms):
                 return Decision(False, "duplicate", effective[2])
-            self._seq += 1
-            seq = self._seq
-            self._newest[state_slot] = seq
-            self._newest_of_type[is_group_command(path)] = seq
+            seq = self._next_seq(state_slot, path)
             slot = (target, path, channel_of(path, args))
             self._latest_seq[slot] = seq
             wait = 0.0
@@ -108,6 +106,18 @@ class CommandGuard:
             if self._latest_seq.get(slot) != seq:
                 return Decision(False, "superseded")
         return Decision(True, seq=seq)
+
+    def _next_seq(self, state_slot: Tuple[str, str], path: str) -> int:
+        """Vergibt die nächste Nummer; Aufrufer muss _lock halten."""
+        self._seq += 1
+        self._newest[state_slot] = self._seq
+        self._newest_of_type[is_group_command(path)] = self._seq
+        return self._seq
+
+    def transmitting(self, target: str, path: str, args: Tuple[Any, ...]) -> int:
+        """Direkt vor dem Senden unter state.send_lock aufrufen: Nummer in Sendereihenfolge."""
+        with self._lock:
+            return self._next_seq((target, channel_of(path, args)), path)
 
     def _is_newest(self, state_slot: Tuple[str, str], path: str, seq: int) -> bool:
         """Kein neuerer Befehl für diesen Kanal oder über den jeweils anderen Weg (Gruppe/Gerät)."""

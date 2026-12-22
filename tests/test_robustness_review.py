@@ -201,6 +201,50 @@ def test_group_command_between_device_commands_invalidates_duplicate(monkeypatch
     assert len(h.sent) == 3
 
 
+def test_overtaken_command_invalidates_cached_state(monkeypatch):
+    """Dimmen wird zuerst zugelassen, aber erst nach dem Ausschalten gesendet."""
+    monkeypatch.setattr(command_guard, "guard", command_guard.CommandGuard(clock=lambda: 0.0, sleep=lambda _s: None))
+    monkeypatch.setattr(state, "config", {})
+    monkeypatch.setattr(state, "config_internal", {})
+    monkeypatch.setattr(state, "LOXONE_HOST", "")
+    monkeypatch.setattr(state, "conn", MagicMock())
+    dim = "/hmip/device/control/setDimLevel"
+    sent, paused, release = [], threading.Event(), threading.Event()
+    original = routes._send_hmip_command_raw
+
+    def raw(func, path, *args):
+        if path == dim:
+            paused.set()
+            assert release.wait(3)
+        return original(func, path, *args)
+
+    def sender(_conn, *args, request_id=None):
+        sent.append(args)
+        transport._resolve_pending(request_id, {"body": {"code": 200}})
+    monkeypatch.setattr(routes, "_send_hmip_command_raw", raw)
+    thread = threading.Thread(target=routes._send_hmip_command, args=(sender, dim, "L", 0.5, 1))
+    thread.start()
+    assert paused.wait(2)
+    routes._send_hmip_command(sender, SWITCH, "L", False, 1)
+    release.set()
+    thread.join(3)
+    rid, error = routes._send_hmip_command(sender, SWITCH, "L", False, 1)
+    assert error is None and routes._command_outcome(rid) == "acknowledged"
+    assert sent == [("L", False, 1), ("L", 0.5, 1), ("L", False, 1)]
+
+
+def test_late_ack_of_overtaken_command_is_not_effective():
+    guard = command_guard.CommandGuard(clock=lambda: 0.0, sleep=lambda _s: None)
+    settings = command_guard.GuardSettings(min_interval_ms=0)
+    dim, off = ("L", 0.5, 1), ("L", False, 1)
+    guard.admit(settings, "L", "/hmip/device/control/setDimLevel", dim, None)
+    guard.admit(settings, "L", SWITCH, off, None)
+    off_seq = guard.transmitting("L", SWITCH, off)
+    guard.transmitting("L", "/hmip/device/control/setDimLevel", dim)
+    guard.record("L", SWITCH, off, "r", off_seq)
+    assert guard.admit(settings, "L", SWITCH, off, None).send
+
+
 # ── 5: Backup ─────────────────────────────────────────────────────────────────
 
 @pytest.fixture
